@@ -19,8 +19,10 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <iomanip>
 #include <numeric>
+#include <tuple>
 #include <fmt/core.h>
 
 #include "bandwidth.h"
@@ -31,6 +33,51 @@
 #include "util/algorithm.h"
 #include "util/bits.h"
 #include "util/span.h"
+
+namespace
+{
+auto& vp_capacity_caches()
+{
+  static std::vector<CACHE*> caches{};
+  return caches;
+}
+
+uint64_t cache_miss_print_period()
+{
+  constexpr uint64_t default_period = 100000;
+  static const uint64_t period = []() -> uint64_t {
+    const char* env_period = std::getenv("CHAMPSIM_CACHE_MISS_PRINT_PERIOD");
+    if (env_period == nullptr || *env_period == '\0') {
+      return default_period;
+    }
+
+    char* end = nullptr;
+    auto parsed = std::strtoull(env_period, &end, 10);
+    if (end == env_period) {
+      return default_period;
+    }
+
+    return parsed;
+  }();
+
+  return period;
+}
+
+struct vp_line_state {
+  bool marked = false;
+  bool evictable = false;
+  bool partial_conflict = false;
+};
+
+vp_line_state vp_state(const champsim::cache_block& cache_block)
+{
+  if (!cache_block.valid || cache_block.vp_byte_mask == 0) {
+    return {};
+  }
+
+  return {true, cache_block.non_vp_byte_mask == 0, cache_block.non_vp_byte_mask != 0};
+}
+} // namespace
 
 CACHE::CACHE(CACHE&& other)
     : operable(other),
@@ -46,6 +93,12 @@ CACHE::CACHE(CACHE&& other)
 
       pref_module_pimpl(std::move(other.pref_module_pimpl)), repl_module_pimpl(std::move(other.repl_module_pimpl))
 {
+  vp_unique_lines = std::move(other.vp_unique_lines);
+  last_live_miss_print = other.last_live_miss_print;
+  vp_line_cycle_last_update = other.vp_line_cycle_last_update;
+  current_vp_marked_lines = other.current_vp_marked_lines;
+  current_vp_evictable_lines = other.current_vp_evictable_lines;
+  current_vp_partial_conflict_lines = other.current_vp_partial_conflict_lines;
   pref_module_pimpl->bind(this);
   repl_module_pimpl->bind(this);
 }
@@ -79,6 +132,12 @@ auto CACHE::operator=(CACHE&& other) -> CACHE&
   this->match_offset_bits = other.match_offset_bits;
   this->virtual_prefetch = other.virtual_prefetch;
   this->pref_activate_mask = std::move(other.pref_activate_mask);
+  this->vp_unique_lines = std::move(other.vp_unique_lines);
+  this->last_live_miss_print = other.last_live_miss_print;
+  this->vp_line_cycle_last_update = other.vp_line_cycle_last_update;
+  this->current_vp_marked_lines = other.current_vp_marked_lines;
+  this->current_vp_evictable_lines = other.current_vp_evictable_lines;
+  this->current_vp_partial_conflict_lines = other.current_vp_partial_conflict_lines;
 
   this->sim_stats = std::move(other.sim_stats);
   this->roi_stats = std::move(other.roi_stats);
@@ -94,13 +153,15 @@ auto CACHE::operator=(CACHE&& other) -> CACHE&
 
 CACHE::tag_lookup_type::tag_lookup_type(const request_type& req, bool local_pref, bool skip)
     : address(req.address), v_address(req.v_address), data(req.data), ip(req.ip), instr_id(req.instr_id), pf_metadata(req.pf_metadata), cpu(req.cpu),
-      type(req.type), prefetch_from_this(local_pref), skip_fill(skip), is_translated(req.is_translated), instr_depend_on_me(req.instr_depend_on_me)
+      type(req.type), vp_byte_mask(req.vp_byte_mask), non_vp_byte_mask(req.non_vp_byte_mask), prefetch_from_this(local_pref), skip_fill(skip),
+      is_translated(req.is_translated), instr_depend_on_me(req.instr_depend_on_me)
 {
 }
 
 CACHE::mshr_type::mshr_type(const tag_lookup_type& req, champsim::chrono::clock::time_point _time_enqueued)
     : address(req.address), v_address(req.v_address), ip(req.ip), instr_id(req.instr_id), cpu(req.cpu), type(req.type),
-      prefetch_from_this(req.prefetch_from_this), time_enqueued(_time_enqueued), instr_depend_on_me(req.instr_depend_on_me), to_return(req.to_return)
+      vp_byte_mask(req.vp_byte_mask), non_vp_byte_mask(req.non_vp_byte_mask), prefetch_from_this(req.prefetch_from_this), time_enqueued(_time_enqueued),
+      instr_depend_on_me(req.instr_depend_on_me), to_return(req.to_return)
 {
 }
 
@@ -122,6 +183,8 @@ CACHE::mshr_type CACHE::mshr_type::merge(mshr_type predecessor, mshr_type succes
   retval.instr_depend_on_me = merged_instr;
   retval.to_return = merged_return;
   retval.data_promise = predecessor.data_promise;
+  retval.vp_byte_mask = predecessor.vp_byte_mask | successor.vp_byte_mask;
+  retval.non_vp_byte_mask = predecessor.non_vp_byte_mask | successor.non_vp_byte_mask;
 
   if constexpr (champsim::debug_print) {
     if (successor.type == access_type::PREFETCH) {
@@ -231,7 +294,11 @@ bool CACHE::handle_fill(const mshr_type& fill_mshr)
       ++sim_stats.pf_fill;
     }
 
-    *way = fill_block(fill_mshr, metadata_thru);
+    auto new_block = fill_block(fill_mshr, metadata_thru);
+    new_block.vp_byte_mask |= fill_mshr.vp_byte_mask;
+    new_block.non_vp_byte_mask |= fill_mshr.non_vp_byte_mask;
+    apply_vp_line_state_transition(*way, new_block);
+    *way = new_block;
   }
 
   // COLLECT STATS
@@ -274,6 +341,9 @@ bool CACHE::try_hit(const tag_lookup_type& handle_pkt)
                                 hit);
 
   if (hit) {
+    record_vp_request(handle_pkt);
+    record_vp_masks(*way, handle_pkt.vp_byte_mask, handle_pkt.non_vp_byte_mask);
+
     sim_stats.hits.increment(std::pair{handle_pkt.type, handle_pkt.cpu});
 
     response_type response{handle_pkt.address, handle_pkt.v_address, way->data, metadata_thru, handle_pkt.instr_depend_on_me};
@@ -310,6 +380,8 @@ auto CACHE::mshr_and_forward_packet(const tag_lookup_type& handle_pkt) -> std::p
   fwd_pkt.data = handle_pkt.data;
   fwd_pkt.instr_id = handle_pkt.instr_id;
   fwd_pkt.ip = handle_pkt.ip;
+  fwd_pkt.vp_byte_mask = handle_pkt.vp_byte_mask;
+  fwd_pkt.non_vp_byte_mask = handle_pkt.non_vp_byte_mask;
 
   fwd_pkt.instr_depend_on_me = handle_pkt.instr_depend_on_me;
   fwd_pkt.response_requested = (!handle_pkt.prefetch_from_this || !handle_pkt.skip_fill);
@@ -367,6 +439,8 @@ bool CACHE::handle_miss(const tag_lookup_type& handle_pkt)
   }
 
   sim_stats.misses.increment(std::pair{handle_pkt.type, handle_pkt.cpu});
+  record_vp_request(handle_pkt);
+  maybe_print_live_miss_stats();
 
   return true;
 }
@@ -384,6 +458,7 @@ bool CACHE::handle_write(const tag_lookup_type& handle_pkt)
   inflight_writes.push_back(to_allocate);
 
   sim_stats.misses.increment(std::pair{handle_pkt.type, handle_pkt.cpu});
+  maybe_print_live_miss_stats();
 
   return true;
 }
@@ -567,10 +642,189 @@ long CACHE::invalidate_entry(champsim::address inval_addr)
   auto inv_way = std::find_if(begin, end, matches_address(inval_addr));
 
   if (inv_way != end) {
+    auto before = *inv_way;
     inv_way->valid = false;
+    apply_vp_line_state_transition(before, *inv_way);
   }
 
   return std::distance(begin, inv_way);
+}
+
+void CACHE::record_vp_request(const tag_lookup_type& pkt)
+{
+  if ((pkt.vp_byte_mask != 0) || (pkt.non_vp_byte_mask != 0)) {
+    for (auto* cache : vp_capacity_caches()) {
+      cache->record_vp_resident_line(pkt.address, pkt.vp_byte_mask, pkt.non_vp_byte_mask);
+    }
+  }
+
+  if (pkt.vp_byte_mask != 0) {
+    ++sim_stats.vp_correct_load_accesses;
+    vp_unique_lines.insert(pkt.address.slice_upper(OFFSET_BITS).to<uint64_t>());
+    sim_stats.vp_unique_lines = static_cast<uint64_t>(std::size(vp_unique_lines));
+  }
+}
+
+bool CACHE::tracks_vp_capacity() const
+{
+  const auto is_data_cache = (NAME.find("_L1D") != std::string::npos) || (NAME.find("_L2C") != std::string::npos) || (NAME.find("LLC") != std::string::npos);
+  return is_data_cache && champsim::to_underlying(OFFSET_BITS) == 6;
+}
+
+void CACHE::record_vp_resident_line(champsim::address address, uint64_t vp_byte_mask, uint64_t non_vp_byte_mask)
+{
+  if (!tracks_vp_capacity() || ((vp_byte_mask == 0) && (non_vp_byte_mask == 0))) {
+    return;
+  }
+
+  auto [set_begin, set_end] = get_set_span(address);
+  auto way = std::find_if(set_begin, set_end, [matcher = matches_address(address)](const auto& x) { return x.valid && matcher(x); });
+  if (way != set_end) {
+    record_vp_masks(*way, vp_byte_mask, non_vp_byte_mask);
+    if (vp_byte_mask != 0) {
+      vp_unique_lines.insert(address.slice_upper(OFFSET_BITS).to<uint64_t>());
+      sim_stats.vp_unique_lines = static_cast<uint64_t>(std::size(vp_unique_lines));
+    }
+  }
+}
+
+void CACHE::record_vp_masks(champsim::cache_block& cache_block, uint64_t vp_byte_mask, uint64_t non_vp_byte_mask)
+{
+  if ((vp_byte_mask == 0) && (non_vp_byte_mask == 0)) {
+    return;
+  }
+
+  auto before = cache_block;
+  cache_block.vp_byte_mask |= vp_byte_mask;
+  cache_block.non_vp_byte_mask |= non_vp_byte_mask;
+  apply_vp_line_state_transition(before, cache_block);
+}
+
+void CACHE::update_vp_line_cycles()
+{
+  if (!tracks_vp_capacity()) {
+    return;
+  }
+
+  const auto cycle = static_cast<uint64_t>(current_time.time_since_epoch() / clock_period);
+  if (cycle <= vp_line_cycle_last_update) {
+    return;
+  }
+
+  const auto elapsed = cycle - vp_line_cycle_last_update;
+  sim_stats.vp_dynamic_cycles += elapsed;
+  sim_stats.vp_dynamic_marked_line_cycles += current_vp_marked_lines * elapsed;
+  sim_stats.vp_dynamic_evictable_line_cycles += current_vp_evictable_lines * elapsed;
+  sim_stats.vp_dynamic_partial_conflict_line_cycles += current_vp_partial_conflict_lines * elapsed;
+  vp_line_cycle_last_update = cycle;
+}
+
+void CACHE::apply_vp_line_state_transition(const champsim::cache_block& before, const champsim::cache_block& after)
+{
+  if (!tracks_vp_capacity()) {
+    return;
+  }
+
+  const auto before_state = vp_state(before);
+  const auto after_state = vp_state(after);
+  if (before_state.marked == after_state.marked && before_state.evictable == after_state.evictable
+      && before_state.partial_conflict == after_state.partial_conflict) {
+    return;
+  }
+
+  update_vp_line_cycles();
+
+  if (before_state.marked) {
+    assert(current_vp_marked_lines > 0);
+    --current_vp_marked_lines;
+  }
+  if (before_state.evictable) {
+    assert(current_vp_evictable_lines > 0);
+    --current_vp_evictable_lines;
+  }
+  if (before_state.partial_conflict) {
+    assert(current_vp_partial_conflict_lines > 0);
+    --current_vp_partial_conflict_lines;
+  }
+
+  if (after_state.marked) {
+    ++current_vp_marked_lines;
+  }
+  if (after_state.evictable) {
+    ++current_vp_evictable_lines;
+  }
+  if (after_state.partial_conflict) {
+    ++current_vp_partial_conflict_lines;
+  }
+
+  const auto same_line =
+      before.valid && after.valid && (before.address.slice_upper(OFFSET_BITS) == after.address.slice_upper(OFFSET_BITS));
+  if (!before_state.evictable && after_state.evictable) {
+    ++sim_stats.vp_evictable_episodes;
+  }
+  if (same_line && before_state.evictable && after_state.partial_conflict) {
+    ++sim_stats.vp_evictable_to_conflict_episodes;
+  }
+}
+
+void CACHE::reset_vp_dynamic_tracking()
+{
+  current_vp_marked_lines = 0;
+  current_vp_evictable_lines = 0;
+  current_vp_partial_conflict_lines = 0;
+  vp_line_cycle_last_update = static_cast<uint64_t>(current_time.time_since_epoch() / clock_period);
+}
+
+void CACHE::finalize_vp_dynamic_stats()
+{
+  update_vp_line_cycles();
+}
+
+std::tuple<uint64_t, uint64_t, uint64_t> CACHE::count_vp_resident_lines() const
+{
+  uint64_t marked = 0;
+  uint64_t evictable = 0;
+  uint64_t partial_conflict = 0;
+
+  for (const auto& cache_block : block) {
+    if (cache_block.valid && cache_block.vp_byte_mask != 0) {
+      ++marked;
+      if (cache_block.non_vp_byte_mask == 0) {
+        ++evictable;
+      } else {
+        ++partial_conflict;
+      }
+    }
+  }
+
+  return {marked, evictable, partial_conflict};
+}
+
+void CACHE::maybe_print_live_miss_stats()
+{
+  const auto period = cache_miss_print_period();
+  if (period == 0) {
+    return;
+  }
+
+  const auto total_misses = static_cast<uint64_t>(sim_stats.misses.total());
+  if (total_misses < last_live_miss_print + period) {
+    return;
+  }
+
+  last_live_miss_print = total_misses;
+
+  const auto total_hits = static_cast<uint64_t>(sim_stats.hits.total());
+  const auto total_accesses = total_hits + total_misses;
+  const auto hit_rate = total_accesses > 0 ? (100.0 * static_cast<double>(total_hits) / static_cast<double>(total_accesses)) : 0.0;
+  auto [marked, evictable, partial_conflict] = count_vp_resident_lines();
+  const auto cache_lines = static_cast<uint64_t>(NUM_SET) * NUM_WAY;
+  const auto evictable_expansion = cache_lines > 0 ? (static_cast<double>(cache_lines + evictable) / static_cast<double>(cache_lines)) : 0.0;
+
+  fmt::print("[CACHE_MISS_PROGRESS] cache: {} phase: {} cycle: {} total_misses: {} total_hits: {} hit_rate: {:.4g}% vp_marked: {} vp_evictable: {} "
+             "vp_partial_conflict: {} vp_evictable_expansion: {:.6g} // printed every {} cache misses; set CHAMPSIM_CACHE_MISS_PRINT_PERIOD=0 to disable\n",
+             NAME, warmup ? "warmup" : "roi", current_time.time_since_epoch() / clock_period, total_misses, total_hits, hit_rate, marked, evictable,
+             partial_conflict, evictable_expansion, period);
 }
 
 bool CACHE::prefetch_line(champsim::address pf_addr, bool fill_this_level, uint32_t prefetch_metadata)
@@ -845,6 +1099,11 @@ void CACHE::initialize()
 
 void CACHE::begin_phase()
 {
+  auto& caches = vp_capacity_caches();
+  if (std::find(std::begin(caches), std::end(caches), this) == std::end(caches)) {
+    caches.push_back(this);
+  }
+
   stats_type new_roi_stats;
   stats_type new_sim_stats;
 
@@ -853,6 +1112,15 @@ void CACHE::begin_phase()
 
   roi_stats = new_roi_stats;
   sim_stats = new_sim_stats;
+  sim_stats.vp_total_cache_lines = static_cast<uint64_t>(NUM_SET) * NUM_WAY;
+  roi_stats.vp_total_cache_lines = sim_stats.vp_total_cache_lines;
+  vp_unique_lines.clear();
+  last_live_miss_print = 0;
+  for (auto& cache_block : block) {
+    cache_block.vp_byte_mask = 0;
+    cache_block.non_vp_byte_mask = 0;
+  }
+  reset_vp_dynamic_tracking();
 
   for (auto* ul : upper_levels) {
     channel_type::stats_type ul_new_roi_stats;
@@ -865,6 +1133,14 @@ void CACHE::begin_phase()
 void CACHE::end_phase(unsigned finished_cpu)
 {
   finished_cpu = finished_cpu;
+  finalize_vp_dynamic_stats();
+  auto [marked, evictable, partial_conflict] = count_vp_resident_lines();
+  sim_stats.vp_total_cache_lines = static_cast<uint64_t>(NUM_SET) * NUM_WAY;
+  sim_stats.vp_unique_lines = static_cast<uint64_t>(std::size(vp_unique_lines));
+  sim_stats.vp_resident_marked_lines_final = marked;
+  sim_stats.vp_resident_evictable_lines_final = evictable;
+  sim_stats.vp_resident_partial_conflict_lines_final = partial_conflict;
+
   roi_stats.total_miss_latency_cycles = sim_stats.total_miss_latency_cycles;
 
   roi_stats.hits = sim_stats.hits;
@@ -877,6 +1153,19 @@ void CACHE::end_phase(unsigned finished_cpu)
   roi_stats.pf_useful = sim_stats.pf_useful;
   roi_stats.pf_useless = sim_stats.pf_useless;
   roi_stats.pf_fill = sim_stats.pf_fill;
+
+  roi_stats.vp_total_cache_lines = sim_stats.vp_total_cache_lines;
+  roi_stats.vp_correct_load_accesses = sim_stats.vp_correct_load_accesses;
+  roi_stats.vp_unique_lines = sim_stats.vp_unique_lines;
+  roi_stats.vp_resident_marked_lines_final = sim_stats.vp_resident_marked_lines_final;
+  roi_stats.vp_resident_evictable_lines_final = sim_stats.vp_resident_evictable_lines_final;
+  roi_stats.vp_resident_partial_conflict_lines_final = sim_stats.vp_resident_partial_conflict_lines_final;
+  roi_stats.vp_dynamic_cycles = sim_stats.vp_dynamic_cycles;
+  roi_stats.vp_dynamic_marked_line_cycles = sim_stats.vp_dynamic_marked_line_cycles;
+  roi_stats.vp_dynamic_evictable_line_cycles = sim_stats.vp_dynamic_evictable_line_cycles;
+  roi_stats.vp_dynamic_partial_conflict_line_cycles = sim_stats.vp_dynamic_partial_conflict_line_cycles;
+  roi_stats.vp_evictable_episodes = sim_stats.vp_evictable_episodes;
+  roi_stats.vp_evictable_to_conflict_episodes = sim_stats.vp_evictable_to_conflict_episodes;
 
   for (auto* ul : upper_levels) {
     ul->roi_stats.RQ_ACCESS = ul->sim_stats.RQ_ACCESS;

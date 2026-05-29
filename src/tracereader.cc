@@ -28,6 +28,7 @@ uint64_t tracereader::instr_unique_id = 0; // NOLINT(cppcoreguidelines-avoid-non
 
 ooo_model_instr apply_branch_target(ooo_model_instr branch, const ooo_model_instr& target)
 {
+  branch.next_ip = target.ip;
   branch.branch_target = (branch.is_branch && branch.branch_taken) ? target.ip : champsim::address{};
   return branch;
 }
@@ -54,7 +55,7 @@ champsim::tracereader get_tracereader_for_type(std::string fname, uint8_t cpu)
 template <typename T, typename S>
 using repeatable_reader_t = champsim::repeatable<champsim::bulk_tracereader<T, S>, uint8_t, std::string>;
 
-champsim::tracereader get_tracereader(const std::string& fname, uint8_t cpu, bool is_cloudsuite, bool repeat)
+champsim::tracereader get_tracereader(const std::string& fname, uint8_t cpu, bool is_cloudsuite, bool is_vp_trace, bool repeat)
 {
   if (is_cloudsuite && repeat) {
     return champsim::get_tracereader_for_type<repeatable_reader_t, cloudsuite_instr>(fname, cpu);
@@ -62,6 +63,14 @@ champsim::tracereader get_tracereader(const std::string& fname, uint8_t cpu, boo
 
   if (is_cloudsuite && !repeat) {
     return champsim::get_tracereader_for_type<champsim::bulk_tracereader, cloudsuite_instr>(fname, cpu);
+  }
+
+  if (is_vp_trace && repeat) {
+    return champsim::get_tracereader_for_type<repeatable_reader_t, vp_input_instr>(fname, cpu);
+  }
+
+  if (is_vp_trace && !repeat) {
+    return champsim::get_tracereader_for_type<champsim::bulk_tracereader, vp_input_instr>(fname, cpu);
   }
 
   if (!is_cloudsuite && repeat) {

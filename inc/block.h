@@ -31,6 +31,9 @@ struct cache_block {
   champsim::address data{};
 
   uint32_t pf_metadata = 0;
+
+  uint64_t vp_byte_mask = 0;
+  uint64_t non_vp_byte_mask = 0;
 };
 } // namespace champsim
 

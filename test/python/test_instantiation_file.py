@@ -74,6 +74,9 @@ class CpuBuilderTest(unittest.TestCase):
     def test_mispredict_penalty(self):
         self.get_element_diff(['.mispredict_penalty(1)'], mispredict_penalty=1)
 
+    def test_value_mispredict_penalty(self):
+        self.get_element_diff(['.value_mispredict_penalty(1)'], value_mispredict_penalty=1)
+
     def test_decode_latency(self):
         self.get_element_diff(['.decode_latency(1)'], decode_latency=1)
 
@@ -111,6 +114,10 @@ class CpuBuilderTest(unittest.TestCase):
     def test_btb(self):
         self.get_element_diff(['.btb<class a_class>()'], _btb_data=[{ 'name': 'a', 'class': 'a_class' }])
         self.get_element_diff(['.btb<class a_class, class b_class>()'], _btb_data=[{ 'name': 'a', 'class': 'a_class' }, { 'name': 'b', 'class': 'b_class' }])
+
+    def test_value_predictor(self):
+        self.get_element_diff(['.value_predictor<class a_class>()'], _value_predictor_data=[{ 'name': 'a', 'class': 'a_class' }])
+        self.get_element_diff(['.value_predictor<class a_class, class b_class>()'], _value_predictor_data=[{ 'name': 'a', 'class': 'a_class' }, { 'name': 'b', 'class': 'b_class' }])
 
 class CacheBuilderTests(unittest.TestCase):
 

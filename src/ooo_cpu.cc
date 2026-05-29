@@ -76,6 +76,7 @@ void O3_CPU::initialize()
   // BRANCH PREDICTOR & BTB
   impl_initialize_branch_predictor();
   impl_initialize_btb();
+  impl_initialize_value_predictor();
 }
 
 void O3_CPU::begin_phase()
@@ -145,6 +146,62 @@ void do_stack_pointer_folding(ooo_model_instr& arch_instr)
     }
   }
 }
+
+uint64_t cacheline_byte_mask(champsim::address addr, std::size_t size)
+{
+  if (size == 0) {
+    return 0;
+  }
+
+  constexpr std::size_t block_size = 64;
+  const auto offset = static_cast<std::size_t>(addr.to<uint64_t>() & (block_size - 1));
+  const auto bytes_in_line = std::min(size, block_size - offset);
+  if (bytes_in_line >= block_size) {
+    return std::numeric_limits<uint64_t>::max();
+  }
+
+  return ((uint64_t{1} << bytes_in_line) - 1) << offset;
+}
+
+uint8_t clipped_reg_count(std::size_t count)
+{
+  return static_cast<uint8_t>(std::min<std::size_t>(count, std::numeric_limits<uint8_t>::max()));
+}
+
+champsim::address next_ip_or_fallthrough(const ooo_model_instr& instr)
+{
+  if (instr.next_ip != champsim::address{}) {
+    return instr.next_ip;
+  }
+
+  if (instr.is_branch && instr.branch_taken && instr.branch_target != champsim::address{}) {
+    return instr.branch_target;
+  }
+
+  return champsim::address{instr.ip.to<uint64_t>() + 4};
+}
+
+champsim::modules::value_predictor::prediction_context make_value_prediction_context(const ooo_model_instr& instr)
+{
+  champsim::modules::value_predictor::prediction_context ctx;
+  ctx.instr_id = instr.instr_id;
+  ctx.ip = instr.ip;
+  ctx.next_ip = next_ip_or_fallthrough(instr);
+  ctx.instr_type = instr.instr_type;
+  ctx.branch_type = static_cast<uint8_t>(instr.branch);
+  ctx.num_sources = clipped_reg_count(std::size(instr.source_registers));
+  ctx.num_destinations = clipped_reg_count(std::size(instr.destination_registers));
+  ctx.branch_taken = instr.branch_taken;
+  ctx.eligible = !std::empty(instr.source_memory) && instr.source_load_value.has_value();
+  return ctx;
+}
+
+uint64_t elapsed_cycles(champsim::chrono::clock::time_point start, champsim::chrono::clock::time_point finish,
+                        champsim::chrono::clock::duration clock_period)
+{
+  const auto cycles = (finish - start) / clock_period;
+  return std::max<uint64_t>(1, static_cast<uint64_t>(cycles));
+}
 } // namespace
 
 bool O3_CPU::do_predict_branch(ooo_model_instr& arch_instr)
@@ -188,6 +245,51 @@ bool O3_CPU::do_predict_branch(ooo_model_instr& arch_instr)
   return stop_fetch;
 }
 
+bool O3_CPU::do_predict_value(ooo_model_instr& arch_instr)
+{
+  auto ctx = make_value_prediction_context(arch_instr);
+
+  if (!std::empty(arch_instr.source_memory)) {
+    ++sim_stats.total_load_instructions;
+  }
+
+  if (!ctx.eligible) {
+    impl_value_predictor_speculative_update(ctx);
+    return false;
+  }
+
+  ++sim_stats.total_value_prediction_candidates;
+  arch_instr.value_prediction_time = current_time;
+
+  auto predicted_value = impl_predict_value(ctx);
+  if (!predicted_value.has_value()) {
+    impl_value_predictor_speculative_update(ctx);
+    return false;
+  }
+
+  arch_instr.value_prediction_valid = true;
+  arch_instr.value_prediction = *predicted_value;
+  arch_instr.value_prediction_correct = (*predicted_value == *arch_instr.source_load_value);
+  ctx.predicted = true;
+  ctx.prediction_correct = arch_instr.value_prediction_correct;
+  ctx.prediction_result = arch_instr.value_prediction_correct ? 1 : 0;
+  ++sim_stats.total_value_predictions;
+
+  bool stop_fetch = false;
+  if (!arch_instr.value_prediction_correct) {
+    ++sim_stats.value_mispredictions;
+    sim_stats.total_rob_occupancy_at_value_mispredict += std::size(ROB);
+    if (!warmup) {
+      fetch_resume_time = champsim::chrono::clock::time_point::max();
+      arch_instr.value_mispredicted = true;
+      stop_fetch = true;
+    }
+  }
+
+  impl_value_predictor_speculative_update(ctx);
+  return stop_fetch;
+}
+
 bool O3_CPU::do_init_instruction(ooo_model_instr& arch_instr)
 {
   // fast warmup eliminates register dependencies between instructions branch predictor, cache contents, and prefetchers are still warmed up
@@ -197,7 +299,15 @@ bool O3_CPU::do_init_instruction(ooo_model_instr& arch_instr)
   }
 
   ::do_stack_pointer_folding(arch_instr);
-  return do_predict_branch(arch_instr);
+  auto branch_stop_fetch = do_predict_branch(arch_instr);
+  auto value_stop_fetch = do_predict_value(arch_instr);
+  return branch_stop_fetch || value_stop_fetch;
+}
+
+void O3_CPU::do_value_predictor_speculative_update(ooo_model_instr& instr)
+{
+  auto ctx = make_value_prediction_context(instr);
+  impl_value_predictor_speculative_update(ctx);
 }
 
 long O3_CPU::check_dib()
@@ -462,6 +572,13 @@ void O3_CPU::do_scheduling(ooo_model_instr& instr)
     dreg = reg_allocator.rename_dest_register(dreg, instr.instr_id);
   }
 
+  if (instr.value_prediction_valid && instr.value_prediction_correct) {
+    for (auto dreg : instr.destination_registers) {
+      reg_allocator.complete_dest_register(dreg);
+    }
+    instr.value_prediction_woke_dependents = true;
+  }
+
   instr.scheduled = true;
 }
 
@@ -509,10 +626,21 @@ void O3_CPU::do_execution(ooo_model_instr& instr)
 void O3_CPU::do_memory_scheduling(ooo_model_instr& instr)
 {
   // load
-  for (auto& smem : instr.source_memory) {
+  for (std::size_t load_idx = 0; load_idx < std::size(instr.source_memory); ++load_idx) {
+    auto& smem = instr.source_memory[load_idx];
     auto q_entry = std::find_if_not(std::begin(LQ), std::end(LQ), [](const auto& lq_entry) { return lq_entry.has_value(); });
     assert(q_entry != std::end(LQ));
     q_entry->emplace(smem, instr.instr_id, instr.ip, instr.asid); // add it to the load queue
+
+    const auto load_size = load_idx < std::size(instr.source_memory_sizes) ? instr.source_memory_sizes[load_idx] : 0;
+    const auto load_byte_mask = cacheline_byte_mask(smem, load_size);
+    if (instr.value_prediction_valid && instr.value_prediction_correct && instr.source_load_value_address.has_value()
+        && *instr.source_load_value_address == smem) {
+      (*q_entry)->vp_byte_mask = cacheline_byte_mask(smem, instr.source_load_value_size);
+      (*q_entry)->non_vp_byte_mask = load_byte_mask & ~(*q_entry)->vp_byte_mask;
+    } else {
+      (*q_entry)->non_vp_byte_mask = load_byte_mask;
+    }
 
     // Check for forwarding
     auto sq_it = std::max_element(std::begin(SQ), std::end(SQ), [smem](const auto& lhs, const auto& rhs) {
@@ -520,7 +648,7 @@ void O3_CPU::do_memory_scheduling(ooo_model_instr& instr)
     });
     if (sq_it != std::end(SQ) && sq_it->virtual_address == smem) {
       if (sq_it->fetch_issued) { // Store already executed
-        (*q_entry)->finish(instr);
+        do_finish_load(**q_entry);
         q_entry->reset();
       } else {
         assert(sq_it->instr_id < instr.instr_id);      // The found SQ entry is a prior store
@@ -597,8 +725,26 @@ void O3_CPU::do_finish_store(const LSQ_ENTRY& sq_entry)
     assert(dependent.has_value()); // LQ entry is still allocated
     assert(dependent->producer_id == sq_entry.instr_id);
 
-    dependent->finish(std::begin(ROB), std::end(ROB));
+    do_finish_load(*dependent);
     dependent.reset();
+  }
+}
+
+void O3_CPU::do_finish_load(const LSQ_ENTRY& lq_entry)
+{
+  auto rob_entry = std::partition_point(std::begin(ROB), std::end(ROB), ooo_model_instr::precedes(lq_entry.instr_id));
+  assert(rob_entry != std::end(ROB));
+
+  lq_entry.finish(*rob_entry);
+
+  if (rob_entry->source_load_value.has_value()) {
+    rob_entry->value_prediction_actual_latency = elapsed_cycles(rob_entry->value_prediction_time, current_time, clock_period);
+  }
+
+  if (rob_entry->value_mispredicted
+      && (!rob_entry->source_load_value_address.has_value() || *rob_entry->source_load_value_address == lq_entry.virtual_address)) {
+    rob_entry->value_mispredicted = false;
+    fetch_resume_time = current_time + VALUE_MISPREDICT_PENALTY;
   }
 }
 
@@ -622,6 +768,8 @@ bool O3_CPU::execute_load(const LSQ_ENTRY& lq_entry)
   data_packet.v_address = lq_entry.virtual_address;
   data_packet.instr_id = lq_entry.instr_id;
   data_packet.ip = lq_entry.ip;
+  data_packet.vp_byte_mask = lq_entry.vp_byte_mask;
+  data_packet.non_vp_byte_mask = lq_entry.non_vp_byte_mask;
 
   if constexpr (champsim::debug_print) {
     fmt::print("[LQ] {} instr_id: {} vaddr: {}\n", __func__, data_packet.instr_id, data_packet.v_address);
@@ -692,7 +840,7 @@ long O3_CPU::handle_memory_return()
   for (champsim::bandwidth l1d_bw{L1D_BANDWIDTH}; l1d_bw.has_remaining() && l1d_it != std::end(L1D_bus.lower_level->returned); l1d_bw.consume(), ++l1d_it) {
     for (auto& lq_entry : LQ) {
       if (lq_entry.has_value() && lq_entry->fetch_issued && champsim::block_number{lq_entry->virtual_address} == champsim::block_number{l1d_it->v_address}) {
-        lq_entry->finish(std::begin(ROB), std::end(ROB));
+        do_finish_load(*lq_entry);
         lq_entry.reset();
         ++progress;
       }
@@ -718,6 +866,21 @@ long O3_CPU::retire_rob()
   // commit register writes to backend RAT
   // and recycle the old physical registers
   for (auto rob_it = retire_begin; rob_it != retire_end; ++rob_it) {
+    if (!std::empty(rob_it->source_memory) && rob_it->source_load_value.has_value()) {
+      champsim::modules::value_predictor::result_context ctx;
+      ctx.instr_id = rob_it->instr_id;
+      ctx.ip = rob_it->ip;
+      ctx.value = *rob_it->source_load_value;
+      ctx.latency = rob_it->value_prediction_actual_latency;
+      ctx.instr_type = rob_it->instr_type;
+      ctx.num_sources = clipped_reg_count(std::size(rob_it->source_registers));
+      ctx.num_destinations = clipped_reg_count(std::size(rob_it->destination_registers));
+      ctx.eligible = true;
+      ctx.predicted = rob_it->value_prediction_valid;
+      ctx.prediction_correct = rob_it->value_prediction_correct;
+      impl_last_value_result(ctx);
+    }
+
     for (auto dreg : rob_it->destination_registers) {
       reg_allocator.retire_dest_register(dreg);
     }
@@ -752,6 +915,23 @@ void O3_CPU::impl_update_btb(champsim::address ip, champsim::address predicted_t
 std::pair<champsim::address, bool> O3_CPU::impl_btb_prediction(champsim::address ip, uint8_t branch_type) const
 {
   return btb_module_pimpl->impl_btb_prediction(ip, branch_type);
+}
+
+void O3_CPU::impl_initialize_value_predictor() const { value_module_pimpl->impl_initialize_value_predictor(); }
+
+std::optional<uint64_t> O3_CPU::impl_predict_value(const champsim::modules::value_predictor::prediction_context& ctx) const
+{
+  return value_module_pimpl->impl_predict_value(ctx);
+}
+
+void O3_CPU::impl_value_predictor_speculative_update(const champsim::modules::value_predictor::prediction_context& ctx) const
+{
+  value_module_pimpl->impl_value_predictor_speculative_update(ctx);
+}
+
+void O3_CPU::impl_last_value_result(const champsim::modules::value_predictor::result_context& ctx) const
+{
+  value_module_pimpl->impl_last_value_result(ctx);
 }
 
 // LCOV_EXCL_START Exclude the following function from LCOV

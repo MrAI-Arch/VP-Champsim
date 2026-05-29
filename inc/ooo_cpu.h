@@ -70,6 +70,8 @@ struct LSQ_ENTRY : champsim::program_ordered<LSQ_ENTRY> {
 
   std::array<uint8_t, 2> asid = {std::numeric_limits<uint8_t>::max(), std::numeric_limits<uint8_t>::max()};
   bool fetch_issued = false;
+  uint64_t vp_byte_mask = 0;
+  uint64_t non_vp_byte_mask = 0;
 
   uint64_t producer_id = std::numeric_limits<uint64_t>::max();
   std::vector<std::reference_wrapper<std::optional<LSQ_ENTRY>>> lq_depend_on_me{};
@@ -126,6 +128,7 @@ public:
   champsim::bandwidth::maximum_type LQ_WIDTH, SQ_WIDTH;
   champsim::bandwidth::maximum_type RETIRE_WIDTH;
   champsim::chrono::clock::duration BRANCH_MISPREDICT_PENALTY;
+  champsim::chrono::clock::duration VALUE_MISPREDICT_PENALTY;
   champsim::chrono::clock::duration DISPATCH_LATENCY;
   champsim::chrono::clock::duration DECODE_LATENCY;
   champsim::chrono::clock::duration SCHEDULING_LATENCY;
@@ -165,6 +168,8 @@ public:
 
   bool do_init_instruction(ooo_model_instr& instr);
   bool do_predict_branch(ooo_model_instr& instr);
+  bool do_predict_value(ooo_model_instr& instr);
+  void do_value_predictor_speculative_update(ooo_model_instr& instr);
   void do_check_dib(ooo_model_instr& instr);
   bool do_fetch_instruction(std::deque<ooo_model_instr>::iterator begin, std::deque<ooo_model_instr>::iterator end);
   void do_dib_update(const ooo_model_instr& instr);
@@ -175,6 +180,7 @@ public:
   void do_sq_forward_to_lq(LSQ_ENTRY& sq_entry, LSQ_ENTRY& lq_entry);
 
   void do_finish_store(const LSQ_ENTRY& sq_entry);
+  void do_finish_load(const LSQ_ENTRY& lq_entry);
   bool do_complete_store(const LSQ_ENTRY& sq_entry);
   bool execute_load(const LSQ_ENTRY& lq_entry);
 
@@ -203,6 +209,15 @@ public:
     virtual std::pair<champsim::address, bool> impl_btb_prediction(champsim::address ip, uint8_t branch_type) = 0;
   };
 
+  struct value_module_concept {
+    virtual ~value_module_concept() = default;
+
+    virtual void impl_initialize_value_predictor() = 0;
+    virtual std::optional<uint64_t> impl_predict_value(const champsim::modules::value_predictor::prediction_context& ctx) = 0;
+    virtual void impl_value_predictor_speculative_update(const champsim::modules::value_predictor::prediction_context& ctx) = 0;
+    virtual void impl_last_value_result(const champsim::modules::value_predictor::result_context& ctx) = 0;
+  };
+
   template <typename... Bs>
   struct branch_module_model final : branch_module_concept {
     std::tuple<Bs...> intern_;
@@ -223,8 +238,20 @@ public:
     [[nodiscard]] std::pair<champsim::address, bool> impl_btb_prediction(champsim::address ip, uint8_t branch_type) final;
   };
 
+  template <typename... Vs>
+  struct value_module_model final : value_module_concept {
+    std::tuple<Vs...> intern_;
+    explicit value_module_model(O3_CPU* cpu) : intern_(Vs{cpu}...) { (void)cpu; /* silence -Wunused-but-set-parameter when sizeof...(Vs) == 0 */ }
+
+    void impl_initialize_value_predictor() final;
+    [[nodiscard]] std::optional<uint64_t> impl_predict_value(const champsim::modules::value_predictor::prediction_context& ctx) final;
+    void impl_value_predictor_speculative_update(const champsim::modules::value_predictor::prediction_context& ctx) final;
+    void impl_last_value_result(const champsim::modules::value_predictor::result_context& ctx) final;
+  };
+
   std::unique_ptr<branch_module_concept> branch_module_pimpl;
   std::unique_ptr<btb_module_concept> btb_module_pimpl;
+  std::unique_ptr<value_module_concept> value_module_pimpl;
 
   // NOLINTBEGIN(readability-make-member-function-const): legacy modules use non-const hooks
   void impl_initialize_branch_predictor() const;
@@ -234,22 +261,31 @@ public:
   void impl_initialize_btb() const;
   void impl_update_btb(champsim::address ip, champsim::address predicted_target, bool taken, uint8_t branch_type) const;
   [[nodiscard]] std::pair<champsim::address, bool> impl_btb_prediction(champsim::address ip, uint8_t branch_type) const;
+
+  void impl_initialize_value_predictor() const;
+  [[nodiscard]] std::optional<uint64_t> impl_predict_value(const champsim::modules::value_predictor::prediction_context& ctx) const;
+  void impl_value_predictor_speculative_update(const champsim::modules::value_predictor::prediction_context& ctx) const;
+  void impl_last_value_result(const champsim::modules::value_predictor::result_context& ctx) const;
   // NOLINTEND(readability-make-member-function-const)
 
-  template <typename... Bs, typename... Ts>
-  explicit O3_CPU(champsim::core_builder<champsim::core_builder_module_type_holder<Bs...>, champsim::core_builder_module_type_holder<Ts...>> b)
+  template <typename... Bs, typename... Ts, typename... Vs>
+  explicit O3_CPU(champsim::core_builder<champsim::core_builder_module_type_holder<Bs...>, champsim::core_builder_module_type_holder<Ts...>,
+                                         champsim::core_builder_module_type_holder<Vs...>>
+                      b)
       : champsim::operable(b.m_clock_period), cpu(b.m_cpu),
         DIB(b.m_dib_set, b.m_dib_way, {champsim::data::bits{champsim::lg2(b.m_dib_window)}}, {champsim::data::bits{champsim::lg2(b.m_dib_window)}}),
         LQ(b.m_lq_size), IFETCH_BUFFER_SIZE(b.m_ifetch_buffer_size), DISPATCH_BUFFER_SIZE(b.m_dispatch_buffer_size), DECODE_BUFFER_SIZE(b.m_decode_buffer_size),
         REGISTER_FILE_SIZE(b.m_register_file_size), ROB_SIZE(b.m_rob_size), SQ_SIZE(b.m_sq_size), DIB_HIT_BUFFER_SIZE(b.m_dib_hit_buffer_size),
         FETCH_WIDTH(b.m_fetch_width), DECODE_WIDTH(b.m_decode_width), DISPATCH_WIDTH(b.m_dispatch_width), SCHEDULER_SIZE(b.m_schedule_width),
         EXEC_WIDTH(b.m_execute_width), DIB_INORDER_WIDTH(b.m_dib_inorder_width), LQ_WIDTH(b.m_lq_width), SQ_WIDTH(b.m_sq_width), RETIRE_WIDTH(b.m_retire_width),
-        BRANCH_MISPREDICT_PENALTY(b.m_mispredict_penalty * b.m_clock_period), DISPATCH_LATENCY(b.m_dispatch_latency * b.m_clock_period),
+        BRANCH_MISPREDICT_PENALTY(b.m_mispredict_penalty * b.m_clock_period),
+        VALUE_MISPREDICT_PENALTY(b.m_value_mispredict_penalty * b.m_clock_period), DISPATCH_LATENCY(b.m_dispatch_latency * b.m_clock_period),
         DECODE_LATENCY(b.m_decode_latency * b.m_clock_period), SCHEDULING_LATENCY(b.m_schedule_latency * b.m_clock_period),
         EXEC_LATENCY(b.m_execute_latency * b.m_clock_period), DIB_HIT_LATENCY(b.m_dib_hit_latency * b.m_clock_period), L1I_BANDWIDTH(b.m_l1i_bw),
         L1D_BANDWIDTH(b.m_l1d_bw), IN_QUEUE_SIZE(2 * champsim::to_underlying(b.m_fetch_width)), L1I_bus(b.m_cpu, b.m_fetch_queues),
         L1D_bus(b.m_cpu, b.m_data_queues), l1i(b.m_l1i), branch_module_pimpl(std::make_unique<branch_module_model<Bs...>>(this)),
-        btb_module_pimpl(std::make_unique<btb_module_model<Ts...>>(this))
+        btb_module_pimpl(std::make_unique<btb_module_model<Ts...>>(this)),
+        value_module_pimpl(std::make_unique<value_module_model<Vs...>>(this))
   {
   }
 };
@@ -367,6 +403,70 @@ std::pair<champsim::address, bool> O3_CPU::btb_module_model<Ts...>::impl_btb_pre
     return std::apply([&](auto&... t) { return (..., process_one(t)); }, intern_);
   }
   return return_type{};
+}
+
+template <typename... Vs>
+void O3_CPU::value_module_model<Vs...>::impl_initialize_value_predictor()
+{
+  [[maybe_unused]] auto process_one = [&](auto& v) {
+    using namespace champsim::modules;
+    if constexpr (value_predictor::has_initialize<decltype(v)>)
+      v.initialize_value_predictor();
+  };
+
+  std::apply([&](auto&... v) { (..., process_one(v)); }, intern_);
+}
+
+template <typename... Vs>
+std::optional<uint64_t> O3_CPU::value_module_model<Vs...>::impl_predict_value(const champsim::modules::value_predictor::prediction_context& ctx)
+{
+  using return_type = std::optional<uint64_t>;
+  [[maybe_unused]] auto process_one = [&](auto& v) {
+    using namespace champsim::modules;
+    if constexpr (value_predictor::has_predict_value<decltype(v), const value_predictor::prediction_context&>)
+      return return_type{v.predict_value(ctx)};
+
+    if constexpr (value_predictor::has_predict_value<decltype(v), champsim::address>)
+      return return_type{v.predict_value(ctx.ip)};
+
+    if constexpr (value_predictor::has_predict_value<decltype(v), uint64_t>)
+      return return_type{v.predict_value(ctx.ip.to<uint64_t>())};
+
+    return return_type{};
+  };
+
+  if constexpr (sizeof...(Vs) > 0) {
+    return std::apply([&](auto&... v) { return (..., process_one(v)); }, intern_);
+  }
+  return return_type{};
+}
+
+template <typename... Vs>
+void O3_CPU::value_module_model<Vs...>::impl_value_predictor_speculative_update(const champsim::modules::value_predictor::prediction_context& ctx)
+{
+  [[maybe_unused]] auto process_one = [&](auto& v) {
+    using namespace champsim::modules;
+    if constexpr (value_predictor::has_speculative_update<decltype(v), const value_predictor::prediction_context&>)
+      v.speculative_update(ctx);
+  };
+
+  std::apply([&](auto&... v) { (..., process_one(v)); }, intern_);
+}
+
+template <typename... Vs>
+void O3_CPU::value_module_model<Vs...>::impl_last_value_result(const champsim::modules::value_predictor::result_context& ctx)
+{
+  [[maybe_unused]] auto process_one = [&](auto& v) {
+    using namespace champsim::modules;
+    if constexpr (value_predictor::has_last_value_result<decltype(v), const value_predictor::result_context&>)
+      v.last_value_result(ctx);
+    else if constexpr (value_predictor::has_last_value_result<decltype(v), champsim::address, uint64_t>)
+      v.last_value_result(ctx.ip, ctx.value);
+    if constexpr (value_predictor::has_last_value_result<decltype(v), uint64_t, uint64_t>)
+      v.last_value_result(ctx.ip.to<uint64_t>(), ctx.value);
+  };
+
+  std::apply([&](auto&... v) { (..., process_one(v)); }, intern_);
 }
 
 #ifdef SET_ASIDE_CHAMPSIM_MODULE

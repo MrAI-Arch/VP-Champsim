@@ -300,7 +300,7 @@ class ParseNormalizedTests(unittest.TestCase):
                         self.assertEqual(frequency, cache_freq)
 
     def test_cores_have_branch_predictors_and_btbs(self):
-        for num_cores, module_key in itertools.product((1,2,4,8), ('_branch_predictor_data', '_btb_data')):
+        for num_cores, module_key in itertools.product((1,2,4,8), ('_branch_predictor_data', '_btb_data', '_value_predictor_data')):
             with self.subTest(num_cores=num_cores, module_key=module_key):
                 test_config = config.parse.NormalizedConfiguration({ 'ooo_cpu': [{ 'name': 'test_cpu'+str(i) } for i in range(num_cores)] })
 
@@ -417,7 +417,7 @@ class NormalizeConfigTest(unittest.TestCase):
         self.assertEqual(result.vmem.get('__test__'), True)
 
     def test_core_params_are_moved_to_core_array(self):
-        core_keys_to_copy = ('frequency', 'ifetch_buffer_size', 'decode_buffer_size', 'dispatch_buffer_size', 'register_file_size', 'rob_size', 'lq_size', 'sq_size', 'fetch_width', 'decode_width', 'dispatch_width', 'execute_width', 'lq_width', 'sq_width', 'retire_width', 'mispredict_penalty', 'scheduler_size', 'decode_latency', 'dispatch_latency', 'schedule_latency', 'execute_latency', 'branch_predictor', 'btb', 'DIB')
+        core_keys_to_copy = ('frequency', 'ifetch_buffer_size', 'decode_buffer_size', 'dispatch_buffer_size', 'register_file_size', 'rob_size', 'lq_size', 'sq_size', 'fetch_width', 'decode_width', 'dispatch_width', 'execute_width', 'lq_width', 'sq_width', 'retire_width', 'mispredict_penalty', 'value_mispredict_penalty', 'scheduler_size', 'decode_latency', 'dispatch_latency', 'schedule_latency', 'execute_latency', 'branch_predictor', 'btb', 'value_predictor', 'DIB')
         for k in core_keys_to_copy:
             with self.subTest(key=k):
                 result = config.parse.NormalizedConfiguration({ k: '__test__' })
@@ -668,7 +668,7 @@ class CoreDefaultNamesTests(unittest.TestCase):
         self.assertIn('DIB', result)
 
     def test_given_names_are_not_overwritten(self):
-        for name in ('L1I', 'L1D', 'ITLB', 'DTLB', 'PTW', 'branch_predictor', 'btb', 'frequency', 'DIB'):
+        for name in ('L1I', 'L1D', 'ITLB', 'DTLB', 'PTW', 'branch_predictor', 'btb', 'value_predictor', 'frequency', 'DIB'):
             with self.subTest(name=name):
                 testval = {'name': 'testcpu', name: 'testname'}
                 result = config.parse.core_default_names(testval)

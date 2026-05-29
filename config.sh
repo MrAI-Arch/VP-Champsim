@@ -50,6 +50,8 @@ if __name__ == '__main__':
             help='A directory to search for branch direction predictors')
     search_group.add_argument('--btb-dir', action='append', default=[], metavar='DIR',
             help='A directory to search for branch target predictors')
+    search_group.add_argument('--vp-dir', action='append', default=[], metavar='DIR',
+            help='A directory to search for load value predictors')
     search_group.add_argument('--prefetcher-dir', action='append', default=[], metavar='DIR',
             help='A directory to search for prefetchers')
     search_group.add_argument('--replacement-dir', action='append', default=[], metavar='DIR',
@@ -88,6 +90,7 @@ if __name__ == '__main__':
         'module_dir': args.module_dir,
         'branch_dir': args.branch_dir,
         'btb_dir': args.btb_dir,
+        'vp_dir': args.vp_dir,
         'pref_dir': args.prefetcher_dir,
         'repl_dir': args.replacement_dir,
         'compile_all_modules': args.compile_all_modules,

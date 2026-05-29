@@ -15,10 +15,25 @@
  */
 
 #include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <ratio>
 #include <utility>
 #include <nlohmann/json.hpp>
 
 #include "stats_printer.h"
+
+namespace
+{
+template <typename N, typename D>
+auto json_ratio(N num, D denom)
+{
+  if (denom > 0) {
+    return nlohmann::json{std::ceil(num) / std::ceil(denom)};
+  }
+  return nlohmann::json{};
+}
+} // namespace
 
 void to_json(nlohmann::json& j, const O3_CPU::stats_type& stats)
 {
@@ -35,8 +50,23 @@ void to_json(nlohmann::json& j, const O3_CPU::stats_type& stats)
 
   j = nlohmann::json{{"instructions", stats.instrs()},
                      {"cycles", stats.cycles()},
-                     {"Avg ROB occupancy at mispredict", std::ceil(stats.total_rob_occupancy_at_branch_mispredict) / std::ceil(total_mispredictions)},
-                     {"mispredict", mpki}};
+                     {"Avg ROB occupancy at mispredict", json_ratio(stats.total_rob_occupancy_at_branch_mispredict, total_mispredictions)},
+                     {"mispredict", mpki},
+                     {"value prediction",
+                      {{"load instructions", stats.total_load_instructions},
+                       {"eligible load instructions", stats.total_value_prediction_candidates},
+                       {"predictions", stats.total_value_predictions},
+                       {"correct predictions", stats.total_value_predictions - stats.value_mispredictions},
+                       {"mispredictions", stats.value_mispredictions},
+                       {"accuracy", json_ratio(100 * (stats.total_value_predictions - stats.value_mispredictions), stats.total_value_predictions)},
+                       {"load coverage", json_ratio(100 * stats.total_value_predictions, stats.total_load_instructions)},
+                       {"correct load coverage",
+                        json_ratio(100 * (stats.total_value_predictions - stats.value_mispredictions), stats.total_load_instructions)},
+                       {"eligible load coverage", json_ratio(100 * stats.total_value_predictions, stats.total_value_prediction_candidates)},
+                       {"eligible correct load coverage",
+                        json_ratio(100 * (stats.total_value_predictions - stats.value_mispredictions), stats.total_value_prediction_candidates)},
+                       {"MPKI", json_ratio(std::kilo::num * stats.value_mispredictions, stats.instrs())},
+                       {"Avg ROB occupancy at value mispredict", json_ratio(stats.total_rob_occupancy_at_value_mispredict, stats.value_mispredictions)}}}};
 }
 
 void to_json(nlohmann::json& j, const CACHE::stats_type& stats)
@@ -46,11 +76,39 @@ void to_json(nlohmann::json& j, const CACHE::stats_type& stats)
   using mshr_merge_value_type = typename decltype(stats.mshr_merge)::value_type;
   using mshr_return_value_type = typename decltype(stats.mshr_return)::value_type;
 
+  const auto dynamic_expansion_denominator = stats.vp_total_cache_lines * stats.vp_dynamic_cycles;
   std::map<std::string, nlohmann::json> statsmap;
   statsmap.emplace("prefetch requested", stats.pf_requested);
   statsmap.emplace("prefetch issued", stats.pf_issued);
   statsmap.emplace("useful prefetch", stats.pf_useful);
   statsmap.emplace("useless prefetch", stats.pf_useless);
+  statsmap.emplace("value prediction capacity",
+                   nlohmann::json{{"cache lines", stats.vp_total_cache_lines},
+                                  {"correct load accesses", stats.vp_correct_load_accesses},
+                                  {"unique cachelines", stats.vp_unique_lines},
+                                  {"max expansion ratio", json_ratio(stats.vp_unique_lines + stats.vp_total_cache_lines, stats.vp_total_cache_lines)},
+                                  {"final marked resident cachelines", stats.vp_resident_marked_lines_final},
+                                  {"final evictable resident cachelines", stats.vp_resident_evictable_lines_final},
+                                  {"final partial conflict resident cachelines", stats.vp_resident_partial_conflict_lines_final},
+                                  {"final marked expansion ratio",
+                                   json_ratio(stats.vp_resident_marked_lines_final + stats.vp_total_cache_lines, stats.vp_total_cache_lines)},
+                                  {"final evictable expansion ratio",
+                                   json_ratio(stats.vp_resident_evictable_lines_final + stats.vp_total_cache_lines, stats.vp_total_cache_lines)},
+                                  {"dynamic cycles", stats.vp_dynamic_cycles},
+                                  {"dynamic average marked resident cachelines",
+                                   json_ratio(stats.vp_dynamic_marked_line_cycles, stats.vp_dynamic_cycles)},
+                                  {"dynamic average evictable resident cachelines",
+                                   json_ratio(stats.vp_dynamic_evictable_line_cycles, stats.vp_dynamic_cycles)},
+                                  {"dynamic average partial conflict resident cachelines",
+                                   json_ratio(stats.vp_dynamic_partial_conflict_line_cycles, stats.vp_dynamic_cycles)},
+                                  {"dynamic marked expansion ratio",
+                                   json_ratio(dynamic_expansion_denominator + stats.vp_dynamic_marked_line_cycles, dynamic_expansion_denominator)},
+                                  {"dynamic evictable expansion ratio",
+                                   json_ratio(dynamic_expansion_denominator + stats.vp_dynamic_evictable_line_cycles, dynamic_expansion_denominator)},
+                                  {"evictable episodes", stats.vp_evictable_episodes},
+                                  {"evictable to conflict episodes", stats.vp_evictable_to_conflict_episodes},
+                                  {"average evictable lifetime",
+                                   json_ratio(stats.vp_dynamic_evictable_line_cycles, stats.vp_evictable_episodes)}});
 
   uint64_t total_downstream_demands = stats.mshr_return.total();
   for (std::size_t cpu = 0; cpu < NUM_CPUS; ++cpu)

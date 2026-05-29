@@ -17,6 +17,7 @@
 #ifndef TRACE_INSTRUCTION_H
 #define TRACE_INSTRUCTION_H
 
+#include <cstddef>
 #include <limits>
 
 // special registers that help us identify branches
@@ -31,6 +32,14 @@ constexpr char REG_INSTRUCTION_POINTER = 26;
 constexpr std::size_t NUM_INSTR_DESTINATIONS_SPARC = 4;
 constexpr std::size_t NUM_INSTR_DESTINATIONS = 2;
 constexpr std::size_t NUM_INSTR_SOURCES = 4;
+constexpr std::size_t MAX_INSTR_LOAD_VALUE_BYTES = 64;
+
+enum vp_instr_type : unsigned char {
+  VP_INSTR_ALU = 1u << 0,
+  VP_INSTR_LOAD = 1u << 1,
+  VP_INSTR_STORE = 1u << 2,
+  VP_INSTR_BRANCH = 1u << 3,
+};
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays): These classes are deliberately trivial
 struct input_instr {
@@ -46,6 +55,32 @@ struct input_instr {
 
   unsigned long long destination_memory[NUM_INSTR_DESTINATIONS]; // output memory
   unsigned long long source_memory[NUM_INSTR_SOURCES];           // input memory
+};
+
+struct vp_input_instr {
+  // instruction pointer or PC (Program Counter)
+  unsigned long long ip;
+
+  // branch info
+  unsigned char is_branch;
+  unsigned char branch_taken;
+
+  unsigned char destination_registers[NUM_INSTR_DESTINATIONS]; // output registers
+  unsigned char source_registers[NUM_INSTR_SOURCES];           // input registers
+
+  unsigned long long destination_memory[NUM_INSTR_DESTINATIONS]; // output memory
+  unsigned long long source_memory[NUM_INSTR_SOURCES];           // input memory
+
+  unsigned char instr_type;
+  unsigned char num_loads;
+  unsigned char num_stores;
+
+  unsigned short load_size[NUM_INSTR_SOURCES];
+  unsigned short store_size[NUM_INSTR_DESTINATIONS];
+  unsigned short load_value_copied[NUM_INSTR_SOURCES];
+
+  unsigned long long load_value_le[NUM_INSTR_SOURCES];
+  unsigned char load_value_bytes[NUM_INSTR_SOURCES][MAX_INSTR_LOAD_VALUE_BYTES];
 };
 
 struct cloudsuite_instr {

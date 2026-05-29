@@ -7,6 +7,11 @@ cpu_stats operator-(cpu_stats lhs, cpu_stats rhs)
   lhs.end_instrs -= rhs.end_instrs;
   lhs.end_cycles -= rhs.end_cycles;
   lhs.total_rob_occupancy_at_branch_mispredict -= rhs.total_rob_occupancy_at_branch_mispredict;
+  lhs.total_rob_occupancy_at_value_mispredict -= rhs.total_rob_occupancy_at_value_mispredict;
+  lhs.total_load_instructions -= rhs.total_load_instructions;
+  lhs.total_value_prediction_candidates -= rhs.total_value_prediction_candidates;
+  lhs.total_value_predictions -= rhs.total_value_predictions;
+  lhs.value_mispredictions -= rhs.value_mispredictions;
 
   lhs.total_branch_types -= rhs.total_branch_types;
   lhs.branch_type_misses -= rhs.branch_type_misses;

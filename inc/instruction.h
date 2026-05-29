@@ -22,13 +22,16 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "address.h"
 #include "champsim.h"
 #include "chrono.h"
 #include "trace_instruction.h"
+#include "util/detect.h"
 
 // branch types
 enum branch_type {
@@ -96,6 +99,7 @@ struct program_ordered {
 
 struct ooo_model_instr : champsim::program_ordered<ooo_model_instr> {
   champsim::address ip{};
+  champsim::address next_ip{};
   champsim::chrono::clock::time_point ready_time{};
 
   bool is_branch = false;
@@ -124,11 +128,36 @@ struct ooo_model_instr : champsim::program_ordered<ooo_model_instr> {
 
   std::vector<champsim::address> destination_memory = {};
   std::vector<champsim::address> source_memory = {};
+  std::vector<std::size_t> source_memory_sizes = {};
+  std::optional<uint64_t> source_load_value = {};
+  std::optional<champsim::address> source_load_value_address = {};
+  std::size_t source_load_value_size = 0;
+  uint8_t instr_type = 0;
+
+  bool value_prediction_valid = false;
+  bool value_prediction_correct = false;
+  bool value_mispredicted = false;
+  bool value_prediction_woke_dependents = false;
+  uint64_t value_prediction = 0;
+  champsim::chrono::clock::time_point value_prediction_time{};
+  uint64_t value_prediction_actual_latency = 1;
 
   // these are indices of instructions in the ROB that depend on me
   std::vector<std::reference_wrapper<ooo_model_instr>> registers_instrs_depend_on_me;
 
 private:
+  template <typename T>
+  using has_load_value_le = decltype(std::declval<T>().load_value_le);
+
+  template <typename T>
+  using has_load_value_copied = decltype(std::declval<T>().load_value_copied);
+
+  template <typename T>
+  using has_load_size = decltype(std::declval<T>().load_size);
+
+  template <typename T>
+  using has_instr_type = decltype(std::declval<T>().instr_type);
+
   template <typename T>
   ooo_model_instr(T instr, std::array<uint8_t, 2> local_asid) : ip(instr.ip), is_branch(instr.is_branch), branch_taken(instr.branch_taken), asid(local_asid)
   {
@@ -138,8 +167,27 @@ private:
     auto dmem_end = std::remove(std::begin(instr.destination_memory), std::end(instr.destination_memory), uint64_t{0});
     std::transform(std::begin(instr.destination_memory), dmem_end, std::back_inserter(this->destination_memory), [](auto x) { return champsim::address{x}; });
 
-    auto smem_end = std::remove(std::begin(instr.source_memory), std::end(instr.source_memory), uint64_t{0});
-    std::transform(std::begin(instr.source_memory), smem_end, std::back_inserter(this->source_memory), [](auto x) { return champsim::address{x}; });
+    for (std::size_t i = 0; i < std::size(instr.source_memory); ++i) {
+      if (instr.source_memory[i] != 0) {
+        source_memory.emplace_back(instr.source_memory[i]);
+        if constexpr (champsim::is_detected_v<has_load_size, T>) {
+          source_memory_sizes.emplace_back(instr.load_size[i]);
+        } else {
+          source_memory_sizes.emplace_back(0);
+        }
+      }
+    }
+
+    if constexpr (champsim::is_detected_v<has_load_value_le, T> && champsim::is_detected_v<has_load_value_copied, T>) {
+      for (std::size_t i = 0; i < std::size(instr.source_memory); ++i) {
+        if (instr.source_memory[i] != 0 && instr.load_value_copied[i] > 0) {
+          source_load_value = instr.load_value_le[i];
+          source_load_value_address = champsim::address{instr.source_memory[i]};
+          source_load_value_size = std::min<std::size_t>(instr.load_value_copied[i], sizeof(*source_load_value));
+          break;
+        }
+      }
+    }
 
     bool writes_sp = std::count(std::begin(destination_registers), std::end(destination_registers), champsim::REG_STACK_POINTER);
     bool writes_ip = std::count(std::begin(destination_registers), std::end(destination_registers), champsim::REG_INSTRUCTION_POINTER);
@@ -189,10 +237,18 @@ private:
     } else {
       branch_taken = false;
     }
+
+    if constexpr (champsim::is_detected_v<has_instr_type, T>) {
+      instr_type = instr.instr_type;
+    } else {
+      instr_type = static_cast<uint8_t>((!destination_registers.empty() ? VP_INSTR_ALU : 0) | (!source_memory.empty() ? VP_INSTR_LOAD : 0)
+                                        | (!destination_memory.empty() ? VP_INSTR_STORE : 0) | (is_branch ? VP_INSTR_BRANCH : 0));
+    }
   }
 
 public:
   ooo_model_instr(uint8_t cpu, input_instr instr) : ooo_model_instr(instr, {cpu, cpu}) {}
+  ooo_model_instr(uint8_t cpu, vp_input_instr instr) : ooo_model_instr(instr, {cpu, cpu}) {}
   ooo_model_instr(uint8_t /*cpu*/, cloudsuite_instr instr) : ooo_model_instr(instr, {instr.asid[0], instr.asid[1]}) {}
 
   [[nodiscard]] std::size_t num_mem_ops() const { return std::size(destination_memory) + std::size(source_memory); }

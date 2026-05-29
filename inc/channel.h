@@ -66,6 +66,9 @@ class channel
     uint64_t instr_id = 0;
     champsim::address ip{};
 
+    uint64_t vp_byte_mask = 0;
+    uint64_t non_vp_byte_mask = 0;
+
     std::vector<uint64_t> instr_depend_on_me{};
   };
 

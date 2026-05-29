@@ -18,6 +18,7 @@
 #define MODULES_H
 
 #include <cstdint>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -97,6 +98,71 @@ struct btb : public bound_to<O3_CPU> {
 
   template <typename T, typename... Args>
   constexpr static bool has_btb_prediction = decltype(predict_branch_member_impl<T, Args...>(0))::value;
+};
+
+struct value_predictor : public bound_to<O3_CPU> {
+  explicit value_predictor(O3_CPU* cpu) : bound_to<O3_CPU>(cpu) {}
+
+  struct prediction_context {
+    uint64_t instr_id = 0;
+    champsim::address ip{};
+    champsim::address next_ip{};
+    uint8_t piece = 0;
+    uint8_t instr_type = 0;
+    uint8_t branch_type = 0;
+    uint8_t num_sources = 0;
+    uint8_t num_destinations = 0;
+    bool branch_taken = false;
+    bool eligible = false;
+    bool predicted = false;
+    bool prediction_correct = false;
+    uint8_t prediction_result = 2; // 0: incorrect, 1: correct, 2: no/unknown prediction
+  };
+
+  struct result_context {
+    uint64_t instr_id = 0;
+    champsim::address ip{};
+    uint64_t value = 0;
+    uint64_t latency = 1;
+    uint8_t instr_type = 0;
+    uint8_t num_sources = 0;
+    uint8_t num_destinations = 0;
+    bool eligible = false;
+    bool predicted = false;
+    bool prediction_correct = false;
+  };
+
+  template <typename T, typename... Args>
+  static auto initialize_member_impl(int) -> decltype(std::declval<T>().initialize_value_predictor(std::declval<Args>()...), std::true_type{});
+  template <typename, typename...>
+  static auto initialize_member_impl(long) -> std::false_type;
+
+  template <typename T, typename... Args>
+  static auto predict_value_member_impl(int) -> decltype(std::declval<T>().predict_value(std::declval<Args>()...), std::true_type{});
+  template <typename, typename...>
+  static auto predict_value_member_impl(long) -> std::false_type;
+
+  template <typename T, typename... Args>
+  static auto speculative_update_member_impl(int) -> decltype(std::declval<T>().speculative_update(std::declval<Args>()...), std::true_type{});
+  template <typename, typename...>
+  static auto speculative_update_member_impl(long) -> std::false_type;
+
+  template <typename T, typename... Args>
+  static auto last_value_result_member_impl(int) -> decltype(std::declval<T>().last_value_result(std::declval<Args>()...), std::true_type{});
+  template <typename, typename...>
+  static auto last_value_result_member_impl(long) -> std::false_type;
+
+  template <typename T, typename... Args>
+  constexpr static bool has_initialize = decltype(initialize_member_impl<T, Args...>(0))::value;
+
+  template <typename T, typename... Args>
+  constexpr static bool has_predict_value = decltype(predict_value_member_impl<T, Args...>(0))::value;
+
+  template <typename T, typename... Args>
+  constexpr static bool has_speculative_update = decltype(speculative_update_member_impl<T, Args...>(0))::value;
+
+  template <typename T, typename... Args>
+  constexpr static bool has_last_value_result = decltype(last_value_result_member_impl<T, Args...>(0))::value;
 };
 
 struct prefetcher : public bound_to<CACHE> {

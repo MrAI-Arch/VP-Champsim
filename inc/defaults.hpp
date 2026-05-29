@@ -21,6 +21,7 @@
 #include "../btb/basic_btb/basic_btb.h"
 #include "../prefetcher/no/no.h"
 #include "../replacement/lru/lru.h"
+#include "../vp/lvp/lvp.h"
 #include "cache_builder.h"
 #include "core_builder.h"
 #include "ptw_builder.h"
@@ -28,7 +29,8 @@
 namespace champsim::defaults
 {
 const auto default_core =
-    champsim::core_builder<champsim::core_builder_module_type_holder<hashed_perceptron>, champsim::core_builder_module_type_holder<basic_btb>>{}
+    champsim::core_builder<champsim::core_builder_module_type_holder<hashed_perceptron>, champsim::core_builder_module_type_holder<basic_btb>,
+                           champsim::core_builder_module_type_holder<lvp>>{}
         .dib_set(32)
         .dib_way(8)
         .dib_window(16)
@@ -49,6 +51,7 @@ const auto default_core =
         .retire_width(champsim::bandwidth::maximum_type{5})
         .dib_inorder_width(champsim::bandwidth::maximum_type{5}) // assumed
         .mispredict_penalty(1)
+        .value_mispredict_penalty(1)
         .schedule_width(champsim::bandwidth::maximum_type{128})
         .decode_latency(1)
         .dib_hit_latency(1)

@@ -32,6 +32,8 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <tuple>
+#include <unordered_set>
 #include <vector>
 
 #include "address.h"
@@ -68,6 +70,8 @@ class CACHE : public champsim::operable
     uint32_t cpu;
 
     access_type type;
+    uint64_t vp_byte_mask = 0;
+    uint64_t non_vp_byte_mask = 0;
     bool prefetch_from_this;
     bool skip_fill;
     bool is_translated;
@@ -99,6 +103,8 @@ public:
     uint32_t cpu;
 
     access_type type;
+    uint64_t vp_byte_mask = 0;
+    uint64_t non_vp_byte_mask = 0;
     bool prefetch_from_this;
 
     uint8_t asid[2] = {std::numeric_limits<uint8_t>::max(), std::numeric_limits<uint8_t>::max()};
@@ -119,6 +125,16 @@ private:
   bool handle_write(const tag_lookup_type& handle_pkt);
   void finish_packet(const response_type& packet);
   void finish_translation(const response_type& packet);
+  void record_vp_request(const tag_lookup_type& pkt);
+  bool tracks_vp_capacity() const;
+  void record_vp_resident_line(champsim::address address, uint64_t vp_byte_mask, uint64_t non_vp_byte_mask);
+  void record_vp_masks(champsim::cache_block& block, uint64_t vp_byte_mask, uint64_t non_vp_byte_mask);
+  void update_vp_line_cycles();
+  void apply_vp_line_state_transition(const champsim::cache_block& before, const champsim::cache_block& after);
+  void reset_vp_dynamic_tracking();
+  void finalize_vp_dynamic_stats();
+  std::tuple<uint64_t, uint64_t, uint64_t> count_vp_resident_lines() const;
+  void maybe_print_live_miss_stats();
 
   void issue_translation(tag_lookup_type& q_entry) const;
 
@@ -148,6 +164,12 @@ private:
   std::deque<tag_lookup_type> internal_PQ{};
   std::deque<tag_lookup_type> inflight_tag_check{};
   std::deque<tag_lookup_type> translation_stash{};
+  std::unordered_set<uint64_t> vp_unique_lines{};
+  uint64_t last_live_miss_print = 0;
+  uint64_t vp_line_cycle_last_update = 0;
+  uint64_t current_vp_marked_lines = 0;
+  uint64_t current_vp_evictable_lines = 0;
+  uint64_t current_vp_partial_conflict_lines = 0;
 
 public:
   std::vector<channel_type*> upper_levels;

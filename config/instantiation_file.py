@@ -48,6 +48,7 @@ core_builder_parts = {
     'dispatch_latency': '.dispatch_latency({dispatch_latency})',
     'schedule_latency': '.schedule_latency({schedule_latency})',
     'execute_latency': '.execute_latency({execute_latency})',
+    'value_mispredict_penalty': '.value_mispredict_penalty({value_mispredict_penalty})',
     'dib_set': '  .dib_set({dib_set})',
     'dib_way': '  .dib_way({dib_way})',
     'dib_window': '  .dib_window({dib_window})',
@@ -55,6 +56,7 @@ core_builder_parts = {
     'L1D': ['.l1d_bandwidth({^l1d_ptr}.MAX_TAG)', '.data_queues(&{^data_queues})'],
     '_branch_predictor_data': '.branch_predictor<{^branch_predictor_string}>()',
     '_btb_data': '.btb<{^btb_string}>()',
+    '_value_predictor_data': '.value_predictor<{^value_predictor_string}>()',
     '_index': '.index({_index})',
     'frequency': '.clock_period(champsim::chrono::picoseconds{{{^clock_period}}})'
 }
@@ -118,6 +120,7 @@ def get_cpu_builder(cpu, caches, ul_pairs):
     local_params = {
         '^branch_predictor_string': ', '.join(f'class {k["class"]}' for k in cpu.get('_branch_predictor_data',[])),
         '^btb_string': ', '.join(f'class {k["class"]}' for k in cpu.get('_btb_data',[])),
+        '^value_predictor_string': ', '.join(f'class {k["class"]}' for k in cpu.get('_value_predictor_data',[])),
         '^fetch_queues': f'channels.at({ul_pairs.index((cpu.get("L1I"), cpu.get("name")))})',
         '^data_queues': f'channels.at({ul_pairs.index((cpu.get("L1D"), cpu.get("name")))})',
         '^l1i_ptr': f'(*std::next(std::begin(caches), {cache_index(cpu.get("L1I"))}))',
@@ -323,6 +326,7 @@ def get_instantiation_lines(cores, caches, ptws, pmem, vmem, build_id):
     datas = itertools.filterfalse(operator.methodcaller('get', 'legacy', False), itertools.chain(
         *(c['_branch_predictor_data'] for c in cores),
         *(c['_btb_data'] for c in cores),
+        *(c['_value_predictor_data'] for c in cores),
         *(c['_prefetcher_data'] for c in caches),
         *(c['_replacement_data'] for c in caches)
     ))

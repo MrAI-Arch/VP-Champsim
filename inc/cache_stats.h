@@ -18,6 +18,19 @@ struct cache_stats {
   uint64_t pf_useless = 0;
   uint64_t pf_fill = 0;
 
+  uint64_t vp_total_cache_lines = 0;
+  uint64_t vp_correct_load_accesses = 0;
+  uint64_t vp_unique_lines = 0;
+  uint64_t vp_resident_marked_lines_final = 0;
+  uint64_t vp_resident_evictable_lines_final = 0;
+  uint64_t vp_resident_partial_conflict_lines_final = 0;
+  uint64_t vp_dynamic_cycles = 0;
+  uint64_t vp_dynamic_marked_line_cycles = 0;
+  uint64_t vp_dynamic_evictable_line_cycles = 0;
+  uint64_t vp_dynamic_partial_conflict_line_cycles = 0;
+  uint64_t vp_evictable_episodes = 0;
+  uint64_t vp_evictable_to_conflict_episodes = 0;
+
   champsim::stats::event_counter<std::pair<access_type, std::remove_cv_t<decltype(NUM_CPUS)>>> hits = {};
   champsim::stats::event_counter<std::pair<access_type, std::remove_cv_t<decltype(NUM_CPUS)>>> misses = {};
   champsim::stats::event_counter<std::pair<access_type, std::remove_cv_t<decltype(NUM_CPUS)>>> mshr_merge = {};

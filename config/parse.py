@@ -233,8 +233,8 @@ class NormalizedConfiguration:
             (
                 'frequency', 'ifetch_buffer_size', 'decode_buffer_size', 'dispatch_buffer_size', 'register_file_size', 'rob_size', 'lq_size',
                 'sq_size', 'fetch_width', 'decode_width', 'dispatch_width', 'execute_width', 'lq_width', 'sq_width',
-                'retire_width', 'mispredict_penalty', 'scheduler_size', 'decode_latency', 'dispatch_latency',
-                'schedule_latency', 'execute_latency', 'branch_predictor', 'btb', 'DIB'
+                'retire_width', 'mispredict_penalty', 'value_mispredict_penalty', 'scheduler_size', 'decode_latency', 'dispatch_latency',
+                'schedule_latency', 'execute_latency', 'branch_predictor', 'btb', 'value_predictor', 'DIB'
             )
         )
         self.cores = [util.chain(cpu, core_from_config, {'name': f'cpu{i}'}) for i,cpu in enumerate(self.cores)]
@@ -305,8 +305,9 @@ class NormalizedConfiguration:
         self.vmem = util.chain(self.vmem, rhs.vmem)
         self.root = util.chain(self.root, rhs.root)
 
-    def apply_defaults_in(self, branch_context, btb_context, prefetcher_context, replacement_context, verbose=False):
+    def apply_defaults_in(self, branch_context, btb_context, prefetcher_context, replacement_context, vp_context=None, verbose=False):
         ''' Apply defaults and produce a result suitible for writing the generated files. '''
+        vp_context = vp_context or branch_context
         if verbose:
             print('D: keys in root', list(self.root.keys()))
             for cpu in self.cores:
@@ -359,6 +360,7 @@ class NormalizedConfiguration:
 
         branch_parse = functools.partial(module_parse, context=branch_context)
         btb_parse = functools.partial(module_parse, context=btb_context)
+        vp_parse = functools.partial(module_parse, context=vp_context)
         replacement_parse = functools.partial(module_parse, context=replacement_context)
         def prefetcher_parse(mod_name, cache):
             return {
@@ -424,7 +426,9 @@ class NormalizedConfiguration:
                 '_branch_predictor_data':
                     [*map(branch_parse, util.wrap_list(c.get('branch_predictor', 'hashed_perceptron')))],
                 '_btb_data':
-                    [*map(btb_parse, util.wrap_list(c.get('btb', 'basic_btb')))]
+                    [*map(btb_parse, util.wrap_list(c.get('btb', 'basic_btb')))],
+                '_value_predictor_data':
+                    [*map(vp_parse, util.wrap_list(c.get('value_predictor', 'lvp')))]
              } for c in cores),
             ).values()
         )
@@ -440,7 +444,8 @@ class NormalizedConfiguration:
             'repl': util.combine_named(*(c['_replacement_data'] for c in caches.values()), replacement_context.find_all()),
             'pref': util.combine_named(*(c['_prefetcher_data'] for c in caches.values()), prefetcher_context.find_all()),
             'branch': util.combine_named(*(c['_branch_predictor_data'] for c in cores), branch_context.find_all()),
-            'btb': util.combine_named(*(c['_btb_data'] for c in cores), btb_context.find_all())
+            'btb': util.combine_named(*(c['_btb_data'] for c in cores), btb_context.find_all()),
+            'vp': util.combine_named(*(c['_value_predictor_data'] for c in cores), vp_context.find_all())
         }
 
         config_extern = {
@@ -450,7 +455,7 @@ class NormalizedConfiguration:
 
         return elements, module_info, config_extern
 
-def parse_config(*configs, module_dir=None, branch_dir=None, btb_dir=None, pref_dir=None, repl_dir=None, compile_all_modules=False, verbose=False): # pylint: disable=line-too-long,
+def parse_config(*configs, module_dir=None, branch_dir=None, btb_dir=None, vp_dir=None, pref_dir=None, repl_dir=None, compile_all_modules=False, verbose=False): # pylint: disable=line-too-long,
     '''
     This is the main parsing dispatch function. Programmatic use of the configuration system should use this as an entry point.
 
@@ -458,6 +463,7 @@ def parse_config(*configs, module_dir=None, branch_dir=None, btb_dir=None, pref_
     :param module_dir: A directory to search for all modules. The structure is assumed to follow the same as the ChampSim repository: branch direction predictors are under `branch/`, replacement policies under `replacement/`, etc.
     :param branch_dir: A directory to search for branch direction predictors
     :param btb_dir: A directory to search for branch target predictors
+    :param vp_dir: A directory to search for load value predictors
     :param pref_dir: A directory to search for prefetchers
     :param repl_dir: A directory to search for replacement policies
     :param compile_all_modules: If true, all modules in the given directories will be compiled. If false, only the module in the configuration will be compiled.
@@ -478,6 +484,7 @@ def parse_config(*configs, module_dir=None, branch_dir=None, btb_dir=None, pref_
     contexts = dict(
         branch_context = modules.ModuleSearchContext(list_dirs('branch', branch_dir or []), verbose=verbose),
         btb_context = modules.ModuleSearchContext(list_dirs('btb', btb_dir or []), verbose=verbose),
+        vp_context = modules.ModuleSearchContext(list_dirs('vp', vp_dir or []), verbose=verbose),
         replacement_context = modules.ModuleSearchContext(list_dirs('replacement', repl_dir or []), verbose=verbose),
         prefetcher_context = modules.ModuleSearchContext(list_dirs('prefetcher', pref_dir or []), verbose=verbose)
     )
@@ -493,7 +500,8 @@ def parse_config(*configs, module_dir=None, branch_dir=None, btb_dir=None, pref_
             *(c['_replacement_data'] for c in elements['caches']),
             *(c['_prefetcher_data'] for c in elements['caches']),
             *(c['_branch_predictor_data'] for c in elements['cores']),
-            *(c['_btb_data'] for c in elements['cores'])
+            *(c['_btb_data'] for c in elements['cores']),
+            *(c['_value_predictor_data'] for c in elements['cores'])
         ))]
 
     return executable_name(*configs), elements, modules_to_compile, module_info, config_file
