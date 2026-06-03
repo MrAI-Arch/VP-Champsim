@@ -332,7 +332,7 @@ class NormalizedConfiguration:
         pmem = util.chain(self.pmem, {
             'name': 'DRAM', 'data_rate': 3200, 'frequency': 1600, 'channels': 1, 'ranks': 1, 'bankgroups': 8, 'banks': 4, 'bank_rows': 65536, 'bank_columns': 1024,
             'channel_width': 8, 'wq_size': 64, 'rq_size': 64, 'tRP': 24, 'tRCD': 24, 'tCAS': 24, 'tRAS' : 52,
-            'refresh_period': 32, 'refreshes_per_period': 8192
+            'tRFC': 0, 'refresh_period': 32, 'refreshes_per_period': 8192
         })
         pmem = util.chain(pmem,(do_deprecation(pmem, pmem_deprecation_keys,pmem_deprecation_warnings)))
         
@@ -361,6 +361,12 @@ class NormalizedConfiguration:
         branch_parse = functools.partial(module_parse, context=branch_context)
         btb_parse = functools.partial(module_parse, context=btb_context)
         vp_parse = functools.partial(module_parse, context=vp_context)
+        def value_predictor_parse(mods):
+            parsed_mods = split_string_or_list(mods)
+            if parsed_mods == 'no':
+                parsed_mods = ['no']
+            return [*map(vp_parse, (m for m in util.wrap_list(parsed_mods) if m != 'no'))]
+
         replacement_parse = functools.partial(module_parse, context=replacement_context)
         def prefetcher_parse(mod_name, cache):
             return {
@@ -428,7 +434,7 @@ class NormalizedConfiguration:
                 '_btb_data':
                     [*map(btb_parse, util.wrap_list(c.get('btb', 'basic_btb')))],
                 '_value_predictor_data':
-                    [*map(vp_parse, util.wrap_list(c.get('value_predictor', 'lvp')))]
+                    value_predictor_parse(c.get('value_predictor', 'lvp'))
              } for c in cores),
             ).values()
         )

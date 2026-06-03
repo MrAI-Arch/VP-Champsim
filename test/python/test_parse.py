@@ -310,6 +310,13 @@ class ParseNormalizedTests(unittest.TestCase):
                 module_names = [c.get(module_key) for c in cores]
                 self.assertNotIn(None, module_names)
 
+    def test_value_predictor_no_is_empty(self):
+        test_config = config.parse.NormalizedConfiguration({ 'ooo_cpu': [{ 'name': 'test_cpu', 'value_predictor': 'no' }] })
+
+        result = test_config.apply_defaults_in(PassthroughContext(), PassthroughContext(), PassthroughContext(), PassthroughContext())
+
+        self.assertEqual(result[0]['cores'][0]['_value_predictor_data'], [])
+
     def test_caches_have_prefetchers_and_replacement(self):
         for num_cores, module_key in itertools.product((1,2,4,8), ('_prefetcher_data', '_replacement_data')):
             with self.subTest(num_cores=num_cores, module_key=module_key):
